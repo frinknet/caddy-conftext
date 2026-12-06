@@ -1,0 +1,10 @@
+<!DOCTYPE html>
+<html>
+<head><title>Funcs</title></head>
+<body>
+{{ $doc := conftextRead "page/index.cft" }}
+<p>{{ $doc.title }}</p>
+{{ $s := conftextSection "built" "note" }}
+<aside>{{ $s.text }}</aside>
+</body>
+</html>

@@ -1,0 +1,14 @@
+example.com {
+	root * /srv/www
+
+	# Block direct downloads of raw .cft files
+	@conftextDirect path *.cft
+	respond @conftextDirect 403
+
+	# Directive path: handler loads <path>/index.cft, doc is the template's `.`
+	conftext {path}/index.cft {
+		template _entry.html
+	}
+
+	file_server
+}

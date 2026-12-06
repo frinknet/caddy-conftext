@@ -1,0 +1,16 @@
+{
+	admin off
+}
+
+:80 {
+	root * /srv/www
+
+	@conftextDirect path *.cft
+	respond @conftextDirect 403
+
+	conftext {path}/index.cft {
+		template _entry.html
+	}
+
+	file_server
+}

@@ -1,0 +1,24 @@
+---
+title: Missouri Caves
+template: article
+count: 7500
+published: true
+tags: [ozarks, "karst, limestone"]
+meta:
+  author: Alex
+---
+Missouri is known as the Cave State, with over 7,500 recorded caves.
+
+```markdown
+-- #escaped_example
+Lines starting with `-- #` inside fenced code blocks are ignored by the parser.
+```
+
+-- #map:mermaid
+graph LR
+    Rolla --> Meramec
+    Rolla --> Onondaga
+
+-- #talk
+Verify latest survey count before publishing v2.
+Use code with caution.

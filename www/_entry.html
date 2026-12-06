@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+<head><title>{{ .title }}</title></head>
+<body>
+  {{/* Directive path: the loaded .cft is the template data (`.`) */}}
+  <main>{{ .main.text }}</main>
+
+  {{/* Funcs path: read another .cft and build a section map */}}
+  {{ $other := conftextRead "guides/ozarks/index.cft" }}
+  {{ $note := conftextSection "built with conftextSection" "note" }}
+  <aside class="note">{{ $note.text }}</aside>
+  <aside class="other">{{ $other.title }}</aside>
+
+  {{- with .talk -}}
+    <aside class="talk">{{ .text }}</aside>
+  {{- end -}}
+</body>
+</html>

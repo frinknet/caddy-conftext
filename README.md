@@ -38,6 +38,28 @@ Registered under `http.handlers.templates.functions.conftext` via
 
 `root` defaults to `.`; `relPath` and `dir` are cleaned and sandboxed so they
 cannot escape `root`. `ext` defaults to `.cft` and accepts `cft` or `.cft`.
+
+## Filesystems
+
+Every path — `root`, the `conftext` handler's `path`/`template`, and the
+template-function arguments — can be written as `<fsname>:path` to use a named
+Caddy filesystem (`caddy.FileSystems`), or left unprefixed to use the default
+(local) filesystem:
+
+```text
+# default (local) filesystem
+conftext {path}/index.cft { root /srv/www }
+
+# named filesystem (registered via JSON config)
+conftext mem:{path}/index.cft
+```
+
+Unprefixed paths are never required to carry a `local:` prefix; no prefix is
+the local filesystem. Reads go through Caddy's file system, so named (possibly
+read-only) filesystems work for `conftextRead`, `conftextList`, and the
+handler/template. `conftextWrite` writes through the local OS filesystem only,
+since Caddy's `fs.FS` abstraction is read-only; writing to a named non-local
+filesystem returns an error.
 Listing is flat, not recursive, and files are visited in name order.
 
 ```text

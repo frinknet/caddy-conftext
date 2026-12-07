@@ -371,10 +371,10 @@ func TestResolveSandbox(t *testing.T) {
 	m := newFuncs(t, root)
 	// filepath.Clean("/"+rel) treats rel as absolute, so "../x" is sandboxed
 	// to "/x" (inside root) and does not escape.
-	if _, err := m.resolve("../escape.cft"); err != nil {
+	if _, _, err := m.resolve("../escape.cft"); err != nil {
 		t.Fatalf("clean('/'+rel) sandboxes ../, should not error: %v", err)
 	}
-	if _, err := m.resolve("ok.cft"); err != nil {
+	if _, _, err := m.resolve("ok.cft"); err != nil {
 		t.Fatalf("in-root path should resolve: %v", err)
 	}
 }
@@ -578,5 +578,62 @@ func TestCloneMapNested(t *testing.T) {
 	if src["title"] != "x" || src["meta"].(map[string]any)["author"] != "a" ||
 		src["list"].([]any)[0] != "one" || src["strs"].([]string)[0] != "a" {
 		t.Fatalf("clone not deep: %v", src)
+	}
+}
+
+func TestSplitFS(t *testing.T) {
+	cases := []struct {
+		in, wantName, wantPath string
+	}{
+		{"", "", ""},
+		{"guides", "", "guides"},
+		{"./guides", "", "./guides"},
+		{"mem:guides", "mem", "guides"},
+		{"mem:/abs/guides", "mem", "/abs/guides"},
+		{"a:b:c", "a", "b:c"},
+	}
+	for _, c := range cases {
+		name, p := splitFS(c.in)
+		if name != c.wantName || p != c.wantPath {
+			t.Fatalf("splitFS(%q) = (%q, %q), want (%q, %q)", c.in, name, p, c.wantName, c.wantPath)
+		}
+	}
+}
+
+func TestConftextReadNamedFilesystem(t *testing.T) {
+	memDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(memDir, "guides"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(memDir, "guides", "doc.cft"),
+		[]byte("---\ntitle: Named\n---\nbody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := &ConftextFunctions{
+		Root:     "mem:guides",
+		fsName:   "mem",
+		basePath: "guides",
+		fsys:     os.DirFS(memDir),
+	}
+	fn := m.CustomTemplateFunctions()["conftextRead"].(func(string) (map[string]any, error))
+	doc, err := fn("doc.cft")
+	if err != nil {
+		t.Fatalf("read from named filesystem: %v", err)
+	}
+	if doc["title"] != "Named" {
+		t.Fatalf("want title Named from named filesystem, got %v", doc["title"])
+	}
+	// the same relative path on the local OS filesystem must not resolve it
+	local := &ConftextFunctions{Root: t.TempDir()}
+	if err := local.Provision(caddy.Context{}); err != nil {
+		t.Fatal(err)
+	}
+	localFn := local.CustomTemplateFunctions()["conftextRead"].(func(string) (map[string]any, error))
+	localDoc, err := localFn("doc.cft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(localDoc) != 0 {
+		t.Fatal("local filesystem should not see the named filesystem's file")
 	}
 }

@@ -9,10 +9,12 @@
 package conftext
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand"
 	"net/http"
-	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -82,13 +84,13 @@ func (m *Conftext) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 	repl := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer)
 	path := repl.ReplaceAll(m.Path, "")
 
-	fullPath, err := m.funcs.resolve(path)
+	_, fullPath, err := m.funcs.resolve(path)
 	if err != nil {
 		return caddyhttp.Error(http.StatusForbidden, err)
 	}
-	info, err := os.Stat(fullPath)
+	info, err := fs.Stat(m.funcs.fsys, fullPath)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return caddyhttp.Error(http.StatusNotFound, err)
 		}
 		return caddyhttp.Error(http.StatusInternalServerError, err)
@@ -117,11 +119,11 @@ func (m *Conftext) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 // file's ModTime is unchanged. text/template is safe for concurrent Execute
 // once parsed, so the cached value is shared across requests.
 func (m *Conftext) template(tplName string) (*template.Template, error) {
-	tplPath, err := m.funcs.resolve(tplName)
+	_, tplPath, err := m.funcs.resolve(tplName)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(tplPath)
+	info, err := fs.Stat(m.funcs.fsys, tplPath)
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +136,7 @@ func (m *Conftext) template(tplName string) (*template.Template, error) {
 		return cached, nil
 	}
 
-	raw, err := os.ReadFile(tplPath)
+	raw, err := fs.ReadFile(m.funcs.fsys, tplPath)
 	if err != nil {
 		return nil, err
 	}
@@ -179,10 +181,14 @@ func (m *Conftext) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 // ConftextFunctions registers conftextRead / conftextWrite / conftextSection into the
 // templates module.
 type ConftextFunctions struct {
+	// Root is the sandbox root, either a local path or "<fsname>:path" to use
+	// a named Caddy filesystem. Unprefixed paths use the default (local) fs.
 	Root string `json:"root,omitempty"`
 
-	absRoot string
-	funcs   template.FuncMap
+	fsys     fs.FS
+	basePath string
+	fsName   string
+	funcs    template.FuncMap
 
 	mu    sync.Mutex
 	cache sync.Map // map[string]cachedDoc, docs and listings keyed by path
@@ -199,11 +205,21 @@ func (m *ConftextFunctions) Provision(ctx caddy.Context) error {
 	if m.Root == "" {
 		m.Root = "."
 	}
-	absRoot, err := filepath.Abs(m.Root)
-	if err != nil {
-		return err
+	m.fsName, m.basePath = splitFS(m.Root)
+	if m.fsName == "" {
+		// the default (local) filesystem: keep an absolute OS path so cache
+		// keys and sandbox checks line up with the on-disk layout.
+		abs, err := filepath.Abs(m.basePath)
+		if err != nil {
+			return err
+		}
+		m.basePath = abs
 	}
-	m.absRoot = absRoot
+	fsys, ok := ctx.FileSystems().Get(m.fsName)
+	if !ok {
+		return fmt.Errorf("conftext: filesystem %q not registered", m.fsName)
+	}
+	m.fsys = fsys
 	m.funcs = m.buildFuncs()
 	return nil
 }
@@ -251,20 +267,24 @@ func cloneMap(src map[string]any) map[string]any {
 	return dst
 }
 
-func (m *ConftextFunctions) resolve(rel string) (string, error) {
-	absRoot := m.absRoot
-	if absRoot == "" {
-		var err error
-		absRoot, err = filepath.Abs(m.Root)
-		if err != nil {
-			return "", err
-		}
+// splitFS splits "<fsname>:path" into the filesystem name and the path within
+// it. The split happens on the first colon. A missing or empty name means the
+// default (local) filesystem; a path with no colon is treated as local.
+func splitFS(p string) (string, string) {
+	if i := strings.Index(p, ":"); i >= 0 {
+		return p[:i], p[i+1:]
 	}
-	target := filepath.Join(absRoot, filepath.Clean("/"+rel))
-	if target != absRoot && !strings.HasPrefix(target, absRoot+string(os.PathSeparator)) {
-		return "", fmt.Errorf("conftext: path escapes root: %s", rel)
+	return "", p
+}
+
+// resolve returns the filesystem and the path within it for rel, sandboxed so
+// it cannot escape basePath. Paths use "/" separators (the io/fs convention).
+func (m *ConftextFunctions) resolve(rel string) (fs.FS, string, error) {
+	target := path.Join(m.basePath, path.Clean("/"+rel))
+	if target != m.basePath && !strings.HasPrefix(target, m.basePath+"/") {
+		return nil, "", fmt.Errorf("conftext: path escapes root: %s", rel)
 	}
-	return target, nil
+	return m.fsys, target, nil
 }
 
 // cachedShared returns the parsed document at fullPath without cloning it,
@@ -276,7 +296,11 @@ func (m *ConftextFunctions) cachedShared(fullPath string, modTime time.Time) (ma
 			return entry.data, nil
 		}
 	}
-	doc, err := lib.ReadFile(fullPath)
+	raw, err := fs.ReadFile(m.fsys, fullPath)
+	if err != nil {
+		return nil, err
+	}
+	doc, err := lib.Parse(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -327,7 +351,7 @@ func nextRefresh() time.Time {
 // caller may mutate it; the documents inside it are shared with the cache and
 // must be treated as read-only.
 func (m *ConftextFunctions) listDir(fullDir, suffix string) map[string]any {
-	info, err := os.Stat(fullDir)
+	info, err := fs.Stat(m.fsys, fullDir)
 	if err != nil {
 		return map[string]any{}
 	}
@@ -341,7 +365,7 @@ func (m *ConftextFunctions) listDir(fullDir, suffix string) map[string]any {
 			modTimes: make(map[string]time.Time),
 			expires:  make(map[string]time.Time),
 		}
-		entries, err := os.ReadDir(fullDir)
+		entries, err := fs.ReadDir(m.fsys, fullDir)
 		if err != nil {
 			return map[string]any{}
 		}
@@ -364,7 +388,7 @@ func (m *ConftextFunctions) listDir(fullDir, suffix string) map[string]any {
 		path := filepath.Join(fullDir, name+suffix)
 		modTime, known := list.modTimes[name]
 		if !known || now.After(list.expires[name]) {
-			st, err := os.Stat(path)
+			st, err := fs.Stat(m.fsys, path)
 			if err != nil {
 				continue
 			}
@@ -418,7 +442,7 @@ func (m *ConftextFunctions) buildFuncs() template.FuncMap {
 			if len(ext) > 0 {
 				suffix = normalizeExt(ext[0])
 			}
-			fullDir, err := m.resolve(dir)
+			_, fullDir, err := m.resolve(dir)
 			if err != nil {
 				return nil, err
 			}
@@ -426,13 +450,13 @@ func (m *ConftextFunctions) buildFuncs() template.FuncMap {
 		},
 
 		"conftextRead": func(relPath string) (map[string]any, error) {
-			fullPath, err := m.resolve(relPath)
+			_, fullPath, err := m.resolve(relPath)
 			if err != nil {
 				return nil, err
 			}
-			info, err := os.Stat(fullPath)
+			info, err := fs.Stat(m.fsys, fullPath)
 			if err != nil {
-				if os.IsNotExist(err) {
+				if errors.Is(err, fs.ErrNotExist) {
 					return map[string]any{}, nil
 				}
 				return nil, err
@@ -441,9 +465,12 @@ func (m *ConftextFunctions) buildFuncs() template.FuncMap {
 		},
 
 		"conftextWrite": func(relPath string, doc map[string]any) (bool, error) {
-			fullPath, err := m.resolve(relPath)
+			_, fullPath, err := m.resolve(relPath)
 			if err != nil {
 				return false, err
+			}
+			if m.fsName != "" {
+				return false, fmt.Errorf("conftextWrite: writes are only supported on the local filesystem")
 			}
 			m.mu.Lock()
 			defer m.mu.Unlock()

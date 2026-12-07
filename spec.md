@@ -740,7 +740,7 @@ html
 <html>
 <head><title>{{ .title }}</title></head>
 <body>
-  <main>{{ markdown .main.text }}</main>
+  <main>{{ markdown .text.text }}</main>
 
   {{- with .map -}}
     {{ if eq .type "mermaid" }}

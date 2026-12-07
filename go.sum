@@ -152,8 +152,8 @@ github.com/felixge/httpsnoop v1.1.0 h1:3YtUj32ZZkqZtt3sZZsClsymw/QDuVfpNhoA31zeO
 github.com/felixge/httpsnoop v1.1.0/go.mod h1:Zqxgdd+1Rkcz8euOqdr7lqgCRJztwr5hp9vDSi5UZCE=
 github.com/frankban/quicktest v1.14.6 h1:7Xjx+VpznH+oBnejlPUj8oUpdxnVs4f8XU8WnHkI4W8=
 github.com/frankban/quicktest v1.14.6/go.mod h1:4ptaffx2x8+WTWXmUCuVU6aPUX1/Mz7zb5vbUoiM6w0=
-github.com/frinknet/go-conftext v0.1.0 h1:Ut5Z3sPFwwp4dyjCikGibGxsQ0YpyAfiRs+smsB4tYg=
-github.com/frinknet/go-conftext v0.1.0/go.mod h1:VGuw6V3nhIhutc8tmWg9AfqpyY3gwMwQMHXlup28xgw=
+github.com/frinknet/go-conftext v1.0.4 h1:Fm0FcHYSNwVmAf4ok7PbgN5TPYWsg8P2MUx9b6VUlVc=
+github.com/frinknet/go-conftext v1.0.4/go.mod h1:VGuw6V3nhIhutc8tmWg9AfqpyY3gwMwQMHXlup28xgw=
 github.com/fsnotify/fsnotify v1.4.7/go.mod h1:jwhsz4b93w/PPRr/qN1Yymfu8t87LnFCMoQvtojpjFo=
 github.com/go-jose/go-jose/v3 v3.0.5 h1:BLLJWbC4nMZOfuPVxoZIxeYsn6Nl2r1fITaJ78UQlVQ=
 github.com/go-jose/go-jose/v3 v3.0.5/go.mod h1:5b+7YgP7ZICgJDBdfjZaIt+H/9L9T/YQrVfLAMboGkQ=

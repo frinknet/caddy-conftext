@@ -10,9 +10,11 @@ package conftext
 
 import (
 	"fmt"
+	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"text/template"
@@ -27,7 +29,7 @@ import (
 )
 
 func init() {
-	caddy.RegisterModule(Conftext{})
+	caddy.RegisterModule(&Conftext{})
 	caddy.RegisterModule(&ConftextFunctions{})
 	httpcaddyfile.RegisterHandlerDirective("conftext", parseCaddyfileHandler)
 	httpcaddyfile.RegisterDirectiveOrder("conftext", "before", "file_server")
@@ -51,9 +53,14 @@ type Conftext struct {
 	Root string `json:"root,omitempty"`
 
 	funcs *ConftextFunctions
+
+	tplMu   sync.RWMutex
+	tpl     *template.Template
+	tplName string
+	tplMod  time.Time
 }
 
-func (Conftext) CaddyModule() caddy.ModuleInfo {
+func (*Conftext) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
 		ID:  "http.handlers.conftext",
 		New: func() caddy.Module { return new(Conftext) },
@@ -79,27 +86,22 @@ func (m *Conftext) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 	if err != nil {
 		return caddyhttp.Error(http.StatusForbidden, err)
 	}
-	doc, err := lib.ReadFile(fullPath)
+	info, err := os.Stat(fullPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return caddyhttp.Error(http.StatusNotFound, err)
 		}
 		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
+	// The handler only reads the document, so it takes the cached value
+	// without the clone the template funcs need for isolation.
+	doc, err := m.funcs.cachedShared(fullPath, info.ModTime())
+	if err != nil {
+		return caddyhttp.Error(http.StatusInternalServerError, err)
+	}
 
 	tplName := repl.ReplaceAll(m.Template, "_entry.html")
-	tplPath, err := m.funcs.resolve(tplName)
-	if err != nil {
-		return caddyhttp.Error(http.StatusInternalServerError, err)
-	}
-	raw, err := os.ReadFile(tplPath)
-	if err != nil {
-		return caddyhttp.Error(http.StatusInternalServerError, err)
-	}
-
-	tpl := template.New(tplName).Option("missingkey=zero")
-	tpl = tpl.Funcs(m.funcs.CustomTemplateFunctions())
-	tpl, err = tpl.Parse(string(raw))
+	tpl, err := m.template(tplName)
 	if err != nil {
 		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
@@ -109,6 +111,45 @@ func (m *Conftext) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyh
 		return caddyhttp.Error(http.StatusInternalServerError, err)
 	}
 	return nil
+}
+
+// template returns the parsed render template, reusing the cached one while the
+// file's ModTime is unchanged. text/template is safe for concurrent Execute
+// once parsed, so the cached value is shared across requests.
+func (m *Conftext) template(tplName string) (*template.Template, error) {
+	tplPath, err := m.funcs.resolve(tplName)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(tplPath)
+	if err != nil {
+		return nil, err
+	}
+
+	m.tplMu.RLock()
+	hit := m.tpl != nil && m.tplName == tplName && m.tplMod.Equal(info.ModTime())
+	cached := m.tpl
+	m.tplMu.RUnlock()
+	if hit {
+		return cached, nil
+	}
+
+	raw, err := os.ReadFile(tplPath)
+	if err != nil {
+		return nil, err
+	}
+	tpl, err := template.New(tplName).
+		Option("missingkey=zero").
+		Funcs(m.funcs.CustomTemplateFunctions()).
+		Parse(string(raw))
+	if err != nil {
+		return nil, err
+	}
+
+	m.tplMu.Lock()
+	m.tpl, m.tplName, m.tplMod = tpl, tplName, info.ModTime()
+	m.tplMu.Unlock()
+	return tpl, nil
 }
 
 // UnmarshalCaddyfile parses `conftext <path> { template <file> [root <dir>] }`.
@@ -140,8 +181,11 @@ func (m *Conftext) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 type ConftextFunctions struct {
 	Root string `json:"root,omitempty"`
 
+	absRoot string
+	funcs   template.FuncMap
+
 	mu    sync.Mutex
-	cache sync.Map // map[string]cachedDoc
+	cache sync.Map // map[string]cachedDoc, docs and listings keyed by path
 }
 
 func (*ConftextFunctions) CaddyModule() caddy.ModuleInfo {
@@ -155,6 +199,12 @@ func (m *ConftextFunctions) Provision(ctx caddy.Context) error {
 	if m.Root == "" {
 		m.Root = "."
 	}
+	absRoot, err := filepath.Abs(m.Root)
+	if err != nil {
+		return err
+	}
+	m.absRoot = absRoot
+	m.funcs = m.buildFuncs()
 	return nil
 }
 
@@ -202,9 +252,13 @@ func cloneMap(src map[string]any) map[string]any {
 }
 
 func (m *ConftextFunctions) resolve(rel string) (string, error) {
-	absRoot, err := filepath.Abs(m.Root)
-	if err != nil {
-		return "", err
+	absRoot := m.absRoot
+	if absRoot == "" {
+		var err error
+		absRoot, err = filepath.Abs(m.Root)
+		if err != nil {
+			return "", err
+		}
 	}
 	target := filepath.Join(absRoot, filepath.Clean("/"+rel))
 	if target != absRoot && !strings.HasPrefix(target, absRoot+string(os.PathSeparator)) {
@@ -213,8 +267,164 @@ func (m *ConftextFunctions) resolve(rel string) (string, error) {
 	return target, nil
 }
 
+// cachedShared returns the parsed document at fullPath without cloning it,
+// reusing the ModTime-keyed cache when the file is unchanged. The returned map
+// is shared with the cache, so callers must treat it as read-only.
+func (m *ConftextFunctions) cachedShared(fullPath string, modTime time.Time) (map[string]any, error) {
+	if v, ok := m.cache.Load(fullPath); ok {
+		if entry, isDoc := v.(cachedDoc); isDoc && entry.modTime.Equal(modTime) {
+			return entry.data, nil
+		}
+	}
+	doc, err := lib.ReadFile(fullPath)
+	if err != nil {
+		return nil, err
+	}
+	m.cache.Store(fullPath, cachedDoc{modTime: modTime, data: doc})
+	return doc, nil
+}
+
+// readCached returns a clone of the parsed document at fullPath, reusing the
+// ModTime-keyed cache when the file is unchanged.
+func (m *ConftextFunctions) readCached(fullPath string, modTime time.Time) (map[string]any, error) {
+	doc, err := m.cachedShared(fullPath, modTime)
+	if err != nil {
+		return nil, err
+	}
+	return cloneMap(doc), nil
+}
+
+// listEntry is the cached state of one directory: the name set, each file's
+// ModTime, and when that file is next due for a re-stat.
+type listEntry struct {
+	dirMod   time.Time
+	names    []string
+	modTimes map[string]time.Time
+	expires  map[string]time.Time
+}
+
+// listRefreshMin and listRefreshMax bound the per-file re-stat delay. Each file
+// draws its own value in this window, so refreshes spread out instead of
+// arriving as one sweep that would show up as a latency spike.
+const (
+	listRefreshMin = 50 * time.Second
+	listRefreshMax = 60 * time.Second
+)
+
+func nextRefresh() time.Time {
+	spread := listRefreshMax - listRefreshMin
+	return time.Now().Add(listRefreshMin + time.Duration(rand.Int63n(int64(spread))))
+}
+
+// listDir returns the parsed documents directly in fullDir whose names end in
+// suffix, keyed by name with the suffix stripped.
+//
+// One Stat on the directory catches added, removed or renamed entries. Each
+// file is re-stated only when its own jittered refresh is due, so a warm call
+// does no per-file syscalls and the work never arrives all at once. Documents
+// resolve through the document cache, so a conftextWrite that deletes one
+// file's entry is visible on the next call. The returned map is fresh, so the
+// caller may mutate it; the documents inside it are shared with the cache and
+// must be treated as read-only.
+func (m *ConftextFunctions) listDir(fullDir, suffix string) map[string]any {
+	info, err := os.Stat(fullDir)
+	if err != nil {
+		return map[string]any{}
+	}
+
+	key := fullDir + "\x00" + suffix
+	entry, _ := m.cache.Load(key)
+	list, ok := entry.(*listEntry)
+	if !ok || !list.dirMod.Equal(info.ModTime()) {
+		list = &listEntry{
+			dirMod:   info.ModTime(),
+			modTimes: make(map[string]time.Time),
+			expires:  make(map[string]time.Time),
+		}
+		entries, err := os.ReadDir(fullDir)
+		if err != nil {
+			return map[string]any{}
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if !strings.HasSuffix(name, suffix) {
+				continue
+			}
+			list.names = append(list.names, strings.TrimSuffix(name, suffix))
+		}
+		sort.Strings(list.names)
+	}
+
+	now := time.Now()
+	out := make(map[string]any, len(list.names))
+	for _, name := range list.names {
+		path := filepath.Join(fullDir, name+suffix)
+		modTime, known := list.modTimes[name]
+		if !known || now.After(list.expires[name]) {
+			st, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			modTime = st.ModTime()
+			list.modTimes[name] = modTime
+			list.expires[name] = nextRefresh()
+		}
+		doc, err := m.cachedShared(path, modTime)
+		if err != nil {
+			continue
+		}
+		out[name] = doc
+	}
+	m.cache.Store(key, list)
+	return out
+}
+
+// normalizeExt lowercases a listing extension and guarantees a leading dot, so
+// "cft", ".cft", and ".CFT" all select the same files.
+func normalizeExt(ext string) string {
+	ext = strings.ToLower(strings.TrimSpace(ext))
+	if ext == "" {
+		return ".cft"
+	}
+	if !strings.HasPrefix(ext, ".") {
+		ext = "." + ext
+	}
+	return ext
+}
+
+// CustomTemplateFunctions returns the function map built at Provision time.
 func (m *ConftextFunctions) CustomTemplateFunctions() template.FuncMap {
+	if m.funcs == nil {
+		m.funcs = m.buildFuncs()
+	}
+	return m.funcs
+}
+
+func (m *ConftextFunctions) buildFuncs() template.FuncMap {
 	return template.FuncMap{
+		"conftextParse": func(text string) (map[string]any, error) {
+			doc, err := lib.Parse([]byte(text))
+			if err != nil {
+				return nil, err
+			}
+			return cloneMap(doc), nil
+		},
+
+		"conftextList": func(dir string, ext ...string) (map[string]any, error) {
+			suffix := normalizeExt("")
+			if len(ext) > 0 {
+				suffix = normalizeExt(ext[0])
+			}
+			fullDir, err := m.resolve(dir)
+			if err != nil {
+				return nil, err
+			}
+			return m.listDir(fullDir, suffix), nil
+		},
+
 		"conftextRead": func(relPath string) (map[string]any, error) {
 			fullPath, err := m.resolve(relPath)
 			if err != nil {
@@ -227,17 +437,7 @@ func (m *ConftextFunctions) CustomTemplateFunctions() template.FuncMap {
 				}
 				return nil, err
 			}
-			if v, ok := m.cache.Load(fullPath); ok {
-				if entry := v.(cachedDoc); entry.modTime.Equal(info.ModTime()) {
-					return cloneMap(entry.data), nil
-				}
-			}
-			doc, err := lib.ReadFile(fullPath)
-			if err != nil {
-				return nil, err
-			}
-			m.cache.Store(fullPath, cachedDoc{modTime: info.ModTime(), data: doc})
-			return cloneMap(doc), nil
+			return m.readCached(fullPath, info.ModTime())
 		},
 
 		"conftextWrite": func(relPath string, doc map[string]any) (bool, error) {

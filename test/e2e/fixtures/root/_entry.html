@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html>
 <head><title>{{ .title }}</title></head>
-<body><main>{{ .main.text }}</main>
+<body><main>{{ .text.text }}</main>
 {{ $s := conftextSection "built" "note" }}<aside>{{ $s.text }}</aside>
 </body>
 </html>

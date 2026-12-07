@@ -3,7 +3,7 @@
 <head><title>{{ .title }}</title></head>
 <body>
   {{/* Directive path: the loaded .cft is the template data (`.`) */}}
-  <main>{{ .main.text }}</main>
+  <main>{{ .text.text }}</main>
 
   {{/* Funcs path: read another .cft and build a section map */}}
   {{ $other := conftextRead "guides/ozarks/index.cft" }}

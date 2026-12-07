@@ -53,6 +53,245 @@ func TestCftReadMissingFile(t *testing.T) {
 	}
 }
 
+func parseFn(m *ConftextFunctions) func(string) (map[string]any, error) {
+	return m.CustomTemplateFunctions()["conftextParse"].(func(string) (map[string]any, error))
+}
+
+func listFn(m *ConftextFunctions) func(string, ...string) (map[string]any, error) {
+	return m.CustomTemplateFunctions()["conftextList"].(func(string, ...string) (map[string]any, error))
+}
+
+func TestCftParseString(t *testing.T) {
+	m := newFuncs(t, t.TempDir())
+	fn := parseFn(m)
+
+	doc, err := fn("---\ntitle: Parsed\n---\nBody here\n")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if doc["title"] != "Parsed" {
+		t.Fatalf("want Parsed, got %v", doc["title"])
+	}
+	sec, ok := doc["text"].(map[string]any)
+	if !ok || sec["text"] != "Body here" {
+		t.Fatalf("unnamed body should land in text: %v", doc["text"])
+	}
+}
+
+func TestCftParseIsolated(t *testing.T) {
+	m := newFuncs(t, t.TempDir())
+	fn := parseFn(m)
+
+	doc, _ := fn("---\ntitle: One\n---\n")
+	doc["title"] = "mutated"
+	again, _ := fn("---\ntitle: One\n---\n")
+	if again["title"] != "One" {
+		t.Fatalf("parse result not isolated: %v", again["title"])
+	}
+}
+
+func TestCftParseInvalid(t *testing.T) {
+	m := newFuncs(t, t.TempDir())
+	if _, err := parseFn(m)("---\ntitle: x\nno colon here\n---\n"); err == nil {
+		t.Fatal("malformed frontmatter should error")
+	}
+}
+
+func TestCftListKeysAreStrippedNames(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "guides", "alpha.cft"), "---\ntitle: Alpha\n---\n")
+	write(t, filepath.Join(root, "guides", "beta.cft"), "---\ntitle: Beta\n---\n")
+	write(t, filepath.Join(root, "guides", "notes.txt"), "ignored")
+	m := newFuncs(t, root)
+
+	list, err := listFn(m)("guides")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list) != 2 {
+		t.Fatalf("want 2 .cft entries, got %d: %v", len(list), list)
+	}
+	alpha, ok := list["alpha"].(map[string]any)
+	if !ok {
+		t.Fatalf("key should be extension-stripped name: %v", list)
+	}
+	if alpha["title"] != "Alpha" {
+		t.Fatalf("bad doc under alpha: %v", alpha)
+	}
+	if _, exists := list["notes"]; exists {
+		t.Fatalf("non-matching extension leaked in: %v", list)
+	}
+}
+
+func TestCftListCustomExt(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "guides", "a.guides"), "---\ntitle: A\n---\n")
+	write(t, filepath.Join(root, "guides", "b.cft"), "---\ntitle: B\n---\n")
+	m := newFuncs(t, root)
+
+	list, err := listFn(m)("guides", ".guides")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("want only .guides, got %v", list)
+	}
+	if _, ok := list["a"].(map[string]any); !ok {
+		t.Fatalf("want key a: %v", list)
+	}
+}
+
+func TestCftListMissingDir(t *testing.T) {
+	m := newFuncs(t, t.TempDir())
+	list, err := listFn(m)("nope")
+	if err != nil {
+		t.Fatalf("missing dir should not error: %v", err)
+	}
+	if len(list) != 0 {
+		t.Fatalf("missing dir should be empty map, got %v", list)
+	}
+}
+
+func TestCftListSharedAndModTime(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "guides", "a.cft"), "---\ntitle: One\n---\n")
+	m := newFuncs(t, root)
+	fn := listFn(m)
+	wr := m.CustomTemplateFunctions()["conftextWrite"].(func(string, map[string]any) (bool, error))
+
+	first, _ := fn("guides")
+	second, _ := fn("guides")
+	if first["a"].(map[string]any)["title"] != "One" {
+		t.Fatalf("want One, got %v", first["a"])
+	}
+	if second["a"].(map[string]any)["title"] != "One" {
+		t.Fatalf("want One, got %v", second["a"])
+	}
+	// the name set is cached, so the listing is not re-read from disk
+	if len(mustNames(t, m)) != 1 {
+		t.Fatal("expected the directory name set to be cached")
+	}
+
+	// invalidating only the file is enough: the listing reflects the write
+	if _, err := wr("guides/a.cft", map[string]any{"title": "Two"}); err != nil {
+		t.Fatal(err)
+	}
+	third, _ := fn("guides")
+	if got := third["a"].(map[string]any)["title"]; got != "Two" {
+		t.Fatalf("listing did not reflect the write: %v", got)
+	}
+
+	// a directory ModTime change (add, remove or rename) rebuilds the name set
+	write(t, filepath.Join(root, "guides", "b.cft"), "---\ntitle: Three\n---\n")
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(filepath.Join(root, "guides"), future, future); err != nil {
+		t.Fatal(err)
+	}
+	fourth, _ := fn("guides")
+	if len(fourth) != 2 {
+		t.Fatalf("listing did not rebuild after an entry was added: %v", fourth)
+	}
+	if got := fourth["b"].(map[string]any)["title"]; got != "Three" {
+		t.Fatalf("want Three, got %v", got)
+	}
+}
+
+// mustNames returns the cached name set for the guides directory.
+func mustNames(t *testing.T, m *ConftextFunctions) []string {
+	t.Helper()
+	v, ok := m.cache.Load(filepath.Join(mustAbs(t, m), "guides") + "\x00.cft")
+	if !ok {
+		t.Fatal("name set not cached")
+	}
+	list, ok := v.(*listEntry)
+	if !ok {
+		t.Fatalf("unexpected cache entry %T", v)
+	}
+	return list.names
+}
+
+func mustAbs(t *testing.T, m *ConftextFunctions) string {
+	t.Helper()
+	abs, err := filepath.Abs(m.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
+}
+
+func TestCftListIgnoresNonMatchingAndDirs(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "guides", "a.cft"), "---\ntitle: A\n---\n")
+	write(t, filepath.Join(root, "guides", "b.txt"), "skip")
+	if err := os.MkdirAll(filepath.Join(root, "guides", "nested.cft"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := newFuncs(t, root)
+
+	list, _ := listFn(m)("guides")
+	if len(list) != 1 {
+		t.Fatalf("want only a.cft, got %v", list)
+	}
+	if _, ok := list["a"].(map[string]any); !ok {
+		t.Fatalf("want key a: %v", list)
+	}
+}
+
+func TestCftWriteInvalidatesList(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "guides", "a.cft"), "---\ntitle: One\n---\n")
+	m := newFuncs(t, root)
+	funcs := m.CustomTemplateFunctions()
+	list := funcs["conftextList"].(func(string, ...string) (map[string]any, error))
+	wr := funcs["conftextWrite"].(func(string, map[string]any) (bool, error))
+
+	first, _ := list("guides")
+	if got := first["a"].(map[string]any)["title"]; got != "One" {
+		t.Fatalf("want One, got %v", got)
+	}
+	// conftextWrite renames a temp file over the target, which changes the
+	// directory ModTime, so the listing rebuilds without explicit invalidation
+	if _, err := wr("guides/a.cft", map[string]any{"title": "Two"}); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := list("guides")
+	if got := second["a"].(map[string]any)["title"]; got != "Two" {
+		t.Fatalf("write did not invalidate the listing: %v", got)
+	}
+}
+
+func TestCftParseDoesNotCache(t *testing.T) {
+	m := newFuncs(t, t.TempDir())
+	fn := parseFn(m)
+
+	if _, err := fn("---\ntitle: Parsed\n---\nbody\n"); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	m.cache.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	if n != 0 {
+		t.Fatalf("conftextParse must not populate the cache, found %d entries", n)
+	}
+}
+
+func TestNormalizeExt(t *testing.T) {
+	cases := map[string]string{
+		"":        ".cft",
+		"cft":     ".cft",
+		".cft":    ".cft",
+		" .CFT ":  ".cft",
+		".guides": ".guides",
+	}
+	for in, want := range cases {
+		if got := normalizeExt(in); got != want {
+			t.Fatalf("normalizeExt(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestCftReadCacheAndClone(t *testing.T) {
 	root := t.TempDir()
 	write(t, filepath.Join(root, "a.cft"), "---\ntitle: Hi\n---\nbody\n")
@@ -160,7 +399,7 @@ func TestCftSection(t *testing.T) {
 func TestHandlerRenders(t *testing.T) {
 	root := t.TempDir()
 	write(t, filepath.Join(root, "page", "index.cft"), "---\ntitle: Hello\n---\nWorld body\n")
-	write(t, filepath.Join(root, "_entry.html"), "<h1>{{ .title }}</h1><p>{{ .main.text }}</p>")
+	write(t, filepath.Join(root, "_entry.html"), "<h1>{{ .title }}</h1><p>{{ .text.text }}</p>")
 
 	m := &Conftext{Path: "page/index.cft", Template: "_entry.html", Root: root}
 	m.funcs = newFuncs(t, root)
@@ -176,6 +415,28 @@ func TestHandlerRenders(t *testing.T) {
 	body := rr.Body.String()
 	if !strings.Contains(body, "<h1>Hello</h1>") || !strings.Contains(body, "World body") {
 		t.Fatalf("bad render: %s", body)
+	}
+}
+
+func TestHandlerRangesListAndParse(t *testing.T) {
+	root := t.TempDir()
+	write(t, filepath.Join(root, "guides", "alpha.cft"), "---\ntitle: Alpha\n---\nbody a\n")
+	write(t, filepath.Join(root, "guides", "beta.cft"), "---\ntitle: Beta\n---\nbody b\n")
+	write(t, filepath.Join(root, "_entry.html"),
+		`{{ range $filename, $conftext := conftextList "guides" ".cft" }}<i>{{ $filename }}={{ $conftext.title }}</i>{{ end }}`)
+
+	m := &Conftext{Path: "guides/alpha.cft", Template: "_entry.html", Root: root}
+	m.funcs = newFuncs(t, root)
+
+	req := httptest.NewRequest(http.MethodGet, "/guides/", nil)
+	req = req.WithContext(context.WithValue(req.Context(), caddy.ReplacerCtxKey, caddy.NewReplacer()))
+	rr := httptest.NewRecorder()
+	if err := m.ServeHTTP(rr, req, nil); err != nil {
+		t.Fatalf("serve: %v", err)
+	}
+	want := "<i>alpha=Alpha</i><i>beta=Beta</i>"
+	if rr.Body.String() != want {
+		t.Fatalf("range over list wrong:\n got %q\nwant %q", rr.Body.String(), want)
 	}
 }
 
@@ -252,7 +513,7 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	if m.Path != "{path}/index.cft" || m.Template != "_entry.html" || m.Root != "/srv/www" {
-		t.Fatalf("bad parse: %+v", m)
+		t.Fatalf("bad parse: path=%q template=%q root=%q", m.Path, m.Template, m.Root)
 	}
 }
 

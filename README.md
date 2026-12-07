@@ -1,8 +1,8 @@
 # caddy-conftext
 
 Caddy v2 plugin that exposes [Conftext](../go-conftext) (`.cft`) documents to
-Caddy's `templates` module as `conftextRead`, `conftextWrite`, and
-`conftextSection`.
+Caddy's `templates` module as `conftextRead`, `conftextWrite`,
+`conftextSection`, `conftextParse`, and `conftextList`.
 
 The `.cft` parser/serializer is a separate, dependency-free library,
 [`go-conftext`](../go-conftext) (package `conftext`). This repo is only the
@@ -12,9 +12,9 @@ isolation, a per-path write lock, and a path sandbox under `root`.
 ## Status
 
 The plugin is implemented: `conftext` handler directive, `conftextRead` /
-`conftextWrite` / `conftextSection` template funcs, ModTime cache, clone-on-read,
-per-path write lock, and path sandbox. `BACKLOG.md` lists the remaining
-e2e gaps.
+`conftextWrite` / `conftextSection` / `conftextParse` / `conftextList` template
+funcs, ModTime cache, clone-on-read, per-path write lock, and path sandbox.
+`BACKLOG.md` lists the remaining e2e gaps.
 
 ## Layout
 
@@ -33,9 +33,22 @@ Registered under `http.handlers.templates.functions.conftext` via
 | `conftextRead`     | `(relPath string) (map[string]any, error)` | Parse a `.cft` under `root`; cached by `ModTime`; returns a clone. Missing file → empty map. |
 | `conftextWrite`    | `(relPath string, doc map[string]any) (bool, error)` | Serialize under `root` under a per-path lock; invalidates the cache entry. |
 | `conftextSection`  | `(text string, sectionType ...string) map[string]any` | Build a `{"type","text"}` section map.           |
+| `conftextParse`    | `(text string) (map[string]any, error)` | Parse `.cft` text held in a string; no file, no cache. Malformed frontmatter → error. |
+| `conftextList`     | `(dir string, ext ...string) (map[string]any, error)` | Parse every `*.cft` (or `ext`) file directly in `dir`; map keyed by filename with the extension stripped, each value a parsed doc. Cached by `ModTime`. Missing dir → empty map. |
 
-`root` defaults to `.`; `relPath` is cleaned and sandboxed so it cannot
-escape `root`.
+`root` defaults to `.`; `relPath` and `dir` are cleaned and sandboxed so they
+cannot escape `root`. `ext` defaults to `.cft` and accepts `cft` or `.cft`.
+Listing is flat, not recursive, and files are visited in name order.
+
+```text
+{{ range $filename, $doc := conftextList "guides" ".cft" }}
+  <h2>{{ $filename }}</h2>
+  <p>{{ $doc.title }}</p>
+{{ end }}
+```
+
+`range` over a map needs `$`-prefixed variables, so `conftextList` is consumed
+as `{{ range $filename, $doc := ... }}`, not `{{ range filename, doc := ... }}`.
 
 ## Caddyfile
 
@@ -62,7 +75,7 @@ example.com {
 
 The `template` subdirective names the template file (relative to `root`)
 the loaded `.cft` is rendered into. The parsed document is the template's
-`.` data, so `{{ .title }}`, `{{ .main.text }}`, and named sections like
+`.` data, so `{{ .title }}`, `{{ .text.text }}`, and named sections like
 `{{ with .talk }}{{ .text }}{{ end }}` are available directly.
 
 The same template can also call the funcs directly — `conftextRead` to load
@@ -78,7 +91,7 @@ sample `.cft`). It is sample content, not a shipped reference site.
 `go.mod` requires the published module:
 
 ```
-require github.com/frinknet/go-conftext v0.1.0
+require github.com/frinknet/go-conftext v1.0.4
 ```
 
 To develop against a local checkout instead, add a temporary replace:
@@ -97,6 +110,23 @@ All Go tooling runs inside Docker; no host toolchain.
 sh test/unit.sh          # gofmt -l . && go vet ./... && go test ./...
 ./build.sh               # builds <slug>:test from NOTICE
 sh test/e2e.sh           # runs the image harness against that image
+sh test/load.sh          # load test: one doc + a directory listing
+```
+
+`test/load.sh` starts `<slug>:test` with a generated Caddyfile and docroot and
+drives it from a stdlib-only Go generator in the builder container. It reports
+mean and p50/p90/p95/p99 latency plus median throughput across trials, and gates
+on `TARGET_RPS` (default 20000) for the single-document route. `WORKERS`
+(default 50), `DURATION` (default 5), `LOAD_TRIALS` (default 3), `LOAD_DOCS`
+(default 64), and `GATE_LIST=1` to gate the listing route too.
+
+The Go benchmarks live in `pkg/conftext/load_test.go`:
+
+```sh
+docker run --rm -v caddy-sf-mod:/mod -v "$PWD":/src -w /src \
+  -e GOMODCACHE=/mod -e GOCACHE=/mod/gocache -e CGO_ENABLED=0 \
+  caddy:2.11.9-builder-alpine \
+  go test -run '^$' -bench . -benchtime 1s ./pkg/conftext/
 ```
 
 `build.sh`, `Dockerfile`, `NOTICE`, and `LICENSE` are operator-owned; report

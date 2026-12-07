@@ -12,5 +12,16 @@
 		template _entry.html
 	}
 
+	@listpath path /list/
+	conftext @listpath guides/alpha.cft {
+		template _list.html
+	}
+
+	@writelist path /writelist/
+	conftext @writelist guides/alpha.cft {
+		template _writelist.html
+		root /srv/writable
+	}
+
 	file_server
 }

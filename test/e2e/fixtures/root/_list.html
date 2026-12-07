@@ -1,0 +1,1 @@
+{{ range $filename, $conftext := conftextList "guides" ".cft" }}<i>{{ $filename }}={{ $conftext.title }}</i>{{ end }}<u>{{ (conftextParse "just text").text.text }}</u>
